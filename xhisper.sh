@@ -20,19 +20,26 @@
 
 [ -f "$HOME/.env" ] && source "$HOME/.env"
 
+RECORDING="/tmp/xhisper.wav"
+LOGFILE="$HOME/.config/xhisper/log"
+
 # Parse command-line arguments
 LOCAL_MODE=0
+REPLAY=0
 WRAP_KEY=""
 for arg in "$@"; do
   case "$arg" in
     --local)
       LOCAL_MODE=1
       ;;
+    --replay)
+      REPLAY=1
+      ;;
     --log)
-      if [ -f "/tmp/xhisper.log" ]; then
-        cat /tmp/xhisper.log
+      if [ -f "$LOGFILE" ]; then
+        cat $LOGFILE
       else
-        echo "No log file found at /tmp/xhisper.log" >&2
+        echo "No log file found at $LOGFILE" >&2
       fi
       exit 0
       ;;
@@ -45,7 +52,7 @@ for arg in "$@"; do
       ;;
     *)
       echo "Error: Unknown option '$arg'" >&2
-      echo "Usage: xhisper [--local] [--log] [--leftalt|--rightalt|--leftctrl|--rightctrl|--leftshift|--rightshift|--super]" >&2
+      echo "Usage: xhisper [--local] [--log] [--replay] [--leftalt|--rightalt|--leftctrl|--rightctrl|--leftshift|--rightshift|--super]" >&2
       exit 1
       ;;
   esac
@@ -63,15 +70,13 @@ else
   XHISPERTOOLD="xhispertoold"
 fi
 
-RECORDING="/tmp/xhisper.wav"
-LOGFILE="/tmp/xhisper.log"
 PROCESS_PATTERN="pw-record.*$RECORDING"
 
 # Get GROQ_API_KEY from environment, or read it from ~/.groq-api-key if not set
 : "${GROQ_API_KEY:=$(cat "$HOME/.groq-api-key" 2>/dev/null)}"
 
 # Optional: Throw an error (also to logfile) if no GROQ key found
-if [ -z "$GROQ_API_KEY" ]; then
+if [ -z "$GROQ_API_KEY" ] && [ "$REPLAY" -eq 0 ]; then
     echo "Error: GROQ_API_KEY env var is not set and ~/.groq-api-key file is missing or empty." >> $LOGFILE
     echo "Error: GROQ_API_KEY env var is not set and ~/.groq-api-key file is missing or empty." >&2
     exit 1
@@ -181,7 +186,7 @@ paste() {
 
   # 2. Push the text to the clipboard buffer and force xclip to stay active in the background
   # (We use -selection clipboard to target Ctrl+V channels)
-  clip_copy $winClass $text
+  clip_copy "$winClass" "$text"
 
   # 3. CRUCIAL: Give the X11 server a tiny window to register xclip's data ownership
   if [[ "$text" != "(recording...)" ]]; then
@@ -244,6 +249,17 @@ logging_end_and_write_to_logfile() {
   echo "Time: ${time}s" >> "$LOGFILE"
 }
 
+TURBO_MARKER="${XDG_CONFIG_HOME:-$HOME/.config}/xhisper/turbo-blocked-until"
+
+groq_transcribe() {
+  curl -s -X POST "https://api.groq.com/openai/v1/audio/transcriptions" \
+    -H "Authorization: Bearer $GROQ_API_KEY" \
+    -H "Content-Type: multipart/form-data" \
+    -F "file=@$1" \
+    -F "model=$2" \
+    -F "prompt=$transcription_prompt"
+}
+
 transcribe() {
   local recording="$1"
   local logging_start=$(date +%s%N)
@@ -252,13 +268,25 @@ transcribe() {
   local is_long_recording=$(echo "$(get_duration "$recording") > $long_recording_threshold" | bc -l)
   local model=$([[ $is_long_recording -eq 1 ]] && echo "whisper-large-v3" || echo "whisper-large-v3-turbo")
 
-  local transcription=$(curl -s -X POST "https://api.groq.com/openai/v1/audio/transcriptions" \
-    -H "Authorization: Bearer $GROQ_API_KEY" \
-    -H "Content-Type: multipart/form-data" \
-    -F "file=@$recording" \
-    -F "model=$model" \
-    -F "prompt=$transcription_prompt" \
-    | jq -r '.text' | sed 's/^ //') # Transcription always returns a leading space, so remove it via sed
+  # Turbo rate-limited recently? Stay on the non-turbo model until the marker expires
+  if [ "$model" = "whisper-large-v3-turbo" ] && [ -f "$TURBO_MARKER" ] && [ "$(date +%s)" -lt "$(cat "$TURBO_MARKER" 2>/dev/null || echo 0)" ]; then
+    model="whisper-large-v3"
+  fi
+
+  local resp
+  resp=$(groq_transcribe "$recording" "$model")
+  if [ "$model" = "whisper-large-v3-turbo" ] && [ "$(echo "$resp" | jq -r '.error.code // empty')" = "rate_limit_exceeded" ]; then
+    # Parse "try again in 1h2m3.5s"; fall back to 1d if a daily limit, else 15m
+    local msg=$(echo "$resp" | jq -r '.error.message') secs
+    secs=$(echo "$msg" | sed -n 's/.*try again in \([0-9hms.]*\).*/\1/p' | awk '{s=0; t=$0; if(match(t,/[0-9.]+h/)){s+=substr(t,RSTART,RLENGTH-1)*3600}; if(match(t,/[0-9.]+m/)){s+=substr(t,RSTART,RLENGTH-1)*60}; if(match(t,/[0-9.]+s/)){s+=substr(t,RSTART,RLENGTH-1)}; printf "%d", s+1}')
+    if [ -z "$secs" ] || [ "$secs" -le 1 ]; then
+      if echo "$msg" | grep -qiE 'per day|ASD'; then secs=86400; else secs=900; fi
+    fi
+    echo $(( $(date +%s) + secs )) > "$TURBO_MARKER"
+    echo "Turbo rate limited ($msg); using whisper-large-v3 for ${secs}s" >> "$LOGFILE"
+    resp=$(groq_transcribe "$recording" "whisper-large-v3")
+  fi
+  local transcription=$(echo "$resp" | jq -r '.text' | sed 's/^ //') # Transcription always returns a leading space, so remove it via sed
 
   logging_end_and_write_to_logfile "Transcription" "$transcription" "$logging_start"
 
@@ -266,6 +294,17 @@ transcribe() {
 }
 
 # Main
+
+if [ "$REPLAY" -eq 1 ]; then
+  # Replay the last logged "Result: [...]" as if it had just been transcribed
+  # (multi-line aware: a Result runs from "Result: [" up to the following "Time:" line)
+  TRANSCRIPTION=$(awk '/^Result: \[/{b=$0;r=1;next} r&&/^Time: /{r=0;l=b;next} r{b=b"\n"$0} END{print l}' "$LOGFILE" 2>/dev/null)
+  TRANSCRIPTION=${TRANSCRIPTION#Result: [}; TRANSCRIPTION=${TRANSCRIPTION%]}
+  [ -z "$TRANSCRIPTION" ] && { echo "No Result found in $LOGFILE" >&2; exit 1; }
+  [[ -x $CONFIG_PROCESSOR ]] && TRANSCRIPTION=$(echo "$TRANSCRIPTION" | $CONFIG_PROCESSOR)
+  paste "$TRANSCRIPTION"
+  exit 0
+fi
 
 # Find recording process, if so then kill
 if pgrep -f "$PROCESS_PATTERN" > /dev/null; then
@@ -281,7 +320,7 @@ if pgrep -f "$PROCESS_PATTERN" > /dev/null; then
     exit 0
   fi
 
-  paste "(transcribing...)"
+  ##paste "(transcribing...)"
 
 	# If we have a 'processor' available then pipe it through that
   if [[ -x $CONFIG_PROCESSOR ]]; then
@@ -290,7 +329,7 @@ if pgrep -f "$PROCESS_PATTERN" > /dev/null; then
     TRANSCRIPTION=$(transcribe "$RECORDING")
   fi
 
-  delete_n_chars 17 # "(transcribing...)"
+  ##delete_n_chars 17 # "(transcribing...)"
 
   paste "$TRANSCRIPTION"
 
